@@ -727,11 +727,13 @@ class AnchorRenderService(private val project: Project) {
             }
         }
 
-        com.thousandyearsofwar.ridenotes.util.NoteLog.info(
-            "render file=${state.file.name} anchors=${anchors.size} painted=${state.painted.size} " +
-                "blocks=${state.painted.sumOf { it.blocks.size }} " +
-                "in ${(System.nanoTime() - startedAt) / 1_000_000}ms"
-        )
+        val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+        if (elapsedMs >= 30) {
+            com.thousandyearsofwar.ridenotes.util.NoteLog.info(
+                "render slow file=${state.file.name} anchors=${anchors.size} painted=${state.painted.size} " +
+                    "blocks=${state.painted.sumOf { it.blocks.size }} in ${elapsedMs}ms"
+            )
+        }
     }
 
     /** gutter 图标被点击：通知面板把列表滚动并选中到该锚点。 */
@@ -788,6 +790,7 @@ class AnchorRenderService(private val project: Project) {
         }
 
         fun dispose() {
+            runCatching { repositionAlarm.cancelAllRequests() }
             runCatching { editor.scrollingModel.removeVisibleAreaListener(scrollListener) }
             runCatching { editor.contentComponent.removeComponentListener(repaintListener) }
             runCatching { editor.component?.removeComponentListener(repaintListener) }
@@ -853,10 +856,23 @@ class AnchorRenderService(private val project: Project) {
 
         val documentListener = object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
-                // inlay 不随文档移动，重挂；highlighter 本身是 marker，自己会跟
-                ApplicationManager.getApplication().invokeLater { reposition() }
+                // 改动在所有锚点之后（典型：文件尾部继续写代码）时块的位置不会变，不用重挂
+                val affectsBlocks = painted.isEmpty() ||
+                    painted.any { it.highlighter.startOffset >= event.offset }
+                if (!affectsBlocks) return
+
+                // highlighter 是 marker 会自己跟；inlay 只需要在停笔后重挂一次
+                repositionAlarm.cancelAllRequests()
+                repositionAlarm.addRequest({
+                    if (!editor.isDisposed) reposition()
+                }, 250)
             }
         }
+
+        /** 文档变化去抖：打字期间每个字符都重挂所有块会把 CPU 打满。 */
+        private val repositionAlarm = com.intellij.util.Alarm(
+            com.intellij.util.Alarm.ThreadToUse.SWING_THREAD, project
+        )
 
         val mouseListener = object : EditorMouseListener {
             /** 鼠标离开编辑器：把链接的"手型"光标恢复成文本光标。 */

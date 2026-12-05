@@ -63,7 +63,7 @@ class NoteRow(
     val anchor: Anchor,
     depth: Int,
     /** 刷新时算好的"原文已变更"标记，渲染器只读这个字段，不做任何 I/O。 */
-    val changed: Boolean = false,
+    var changed: Boolean = false,
     val mirrorId: String? = null
 ) : Row(depth) {
     override val id: String get() = if (mirrorId == null) anchor.id else "m:$mirrorId:${anchor.id}"
@@ -314,6 +314,7 @@ class NotesPanel(private val project: Project) : JPanel(BorderLayout()) {
 
     private var watchedDocument: com.intellij.openapi.editor.Document? = null
     private var documentWatcher: com.intellij.openapi.editor.event.DocumentListener? = null
+    private val refreshAlarm = com.intellij.util.Alarm(com.intellij.util.Alarm.ThreadToUse.SWING_THREAD, project)
 
     /** 每次 refresh 重建一次：anchorId -> (相对路径, 锚点)。避免每行都去重读全部分片。 */
     private var anchorIndex: Map<String, Pair<String, com.thousandyearsofwar.ridenotes.model.Anchor>> = emptyMap()
@@ -329,7 +330,9 @@ class NotesPanel(private val project: Project) : JPanel(BorderLayout()) {
         watchedDocument?.let { old -> documentWatcher?.let { old.removeDocumentListener(it) } }
         val watcher = object : com.intellij.openapi.editor.event.DocumentListener {
             override fun documentChanged(event: com.intellij.openapi.editor.event.DocumentEvent) {
-                ApplicationManager.getApplication().invokeLater { refresh() }
+                // 每次按键都全量 refresh（要扫全项目的锚点）太贵：停笔 350ms 后刷一次
+                refreshAlarm.cancelAllRequests()
+                refreshAlarm.addRequest({ refresh() }, 350)
             }
         }
         document.addDocumentListener(watcher, project)
@@ -726,23 +729,18 @@ class NotesPanel(private val project: Project) : JPanel(BorderLayout()) {
         }
 
         // 行号锚定：所有笔记都留在自己的分组里，只在行上标 ⚠
-        // ⚠ 在刷新时一次性算好（读锁内），渲染器只读字段，避免 paint 期间做 I/O
-        val changedById = com.intellij.openapi.application.ApplicationManager.getApplication()
-            .runReadAction<Map<String, Boolean>> {
-                val result = HashMap<String, Boolean>(anchorIndex.size)
-                anchorIndex.values.forEach { (path, anchor) ->
-                    val file = fileOf(path)
-                    val document = file?.let {
-                        com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(it)
-                    }
-                    result[anchor.id] = when {
-                        file == null -> true
-                        document == null -> false
-                        else -> com.thousandyearsofwar.ridenotes.model.Anchoring.textChanged(document, anchor)
-                    }
-                }
-                result
+        // ⚠ 只为"实际显示出来的行"计算（折叠组、被筛掉的行不读文档），按锚点去重
+        fun computeChanged(path: String, anchor: Anchor): Boolean {
+            val file = fileOf(path)
+            val document = file?.let {
+                com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(it)
             }
+            return when {
+                file == null -> true
+                document == null -> false
+                else -> com.thousandyearsofwar.ridenotes.model.Anchoring.textChanged(document, anchor)
+            }
+        }
 
         // 有筛选时忽略折叠状态，自动展开命中的分组
         val filtering = isFiltering()
@@ -799,7 +797,7 @@ class NotesPanel(private val project: Project) : JPanel(BorderLayout()) {
                     @Suppress("UNCHECKED_CAST")
                     val (path, anchor) = child.third as Pair<String, Anchor>
                     if (!matchesFilter(anchor, path)) return@forEach
-                    out.add(NoteRow(path, anchor, depth, changedById[anchor.id] ?: false, mirrorId))
+                    out.add(NoteRow(path, anchor, depth, false, mirrorId))
                     if (anchor.notes.size > 1 && anchor.id in expandedNotes) {
                         anchor.notes.forEach { note ->
                             out.add(NoteItemRow(path, anchor, note, depth + 1, mirrorId))
@@ -816,6 +814,20 @@ class NotesPanel(private val project: Project) : JPanel(BorderLayout()) {
             .ifEmpty { listOfNotNull(selectedId) }
 
         val rows = build(null, 0)
+
+        // 只为显示出来的笔记行计算 ⚠（同一锚点只算一次；折叠/被筛掉的行不读文档）
+        val noteRows = rows.filterIsInstance<NoteRow>()
+        if (noteRows.isNotEmpty()) {
+            com.intellij.openapi.application.ApplicationManager.getApplication().runReadAction<Unit> {
+                val cache = HashMap<String, Boolean>()
+                noteRows.forEach { row ->
+                    row.changed = cache.getOrPut(row.anchor.id) {
+                        computeChanged(row.relativePath, row.anchor)
+                    }
+                }
+            }
+        }
+
         model.replace(rows)
 
         if (previousSelection.isNotEmpty()) {

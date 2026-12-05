@@ -27,7 +27,8 @@ object SemanticClassifier {
     data class Facts(
         val stamp: Long,
         val keys: Map<String, TextAttributesKey>,
-        val types: Set<String>
+        val types: Set<String>,
+        val computedAt: Long = System.nanoTime()
     )
 
     private val CACHE = ConcurrentHashMap<VirtualFile, Facts>()
@@ -35,7 +36,11 @@ object SemanticClassifier {
     private const val MAX_PSI_BYTES = 512L * 1024
 
     fun facts(project: Project, file: VirtualFile): Facts {
-        CACHE[file]?.let { if (it.stamp == file.modificationStamp) return it }
+        // 连续重挂（拖动/打字停顿）时复用上一次分析结果，最多 1.5s
+        CACHE[file]?.let {
+            if (it.stamp == file.modificationStamp) return it
+            if (System.nanoTime() - it.computedAt < 1_500_000_000L) return it
+        }
 
         val keys = HashMap<String, TextAttributesKey>()
         val types = HashSet<String>()
