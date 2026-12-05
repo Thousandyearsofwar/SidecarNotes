@@ -49,10 +49,22 @@ object FontFallback {
      * 把文本切成 (字体, 片段) 序列：主字体能显示的走主字体，其余走回退字体。
      * 相邻同字体的片段会合并，避免逐字绘制。
      */
+    /** 绘制每帧都会重新切同一批字符串；缓存后滚动时省掉大量 canDisplay/分段。 */
+    private val segmentCache = java.util.concurrent.ConcurrentHashMap<String, List<Pair<Font, String>>>()
+
     fun segments(primary: Font, text: String): List<Pair<Font, String>> {
         if (text.isEmpty()) return emptyList()
         if (canDisplayAll(primary, text)) return listOf(primary to text)
 
+        val key = "${primary.name}|${primary.size}|${primary.style}|$text"
+        segmentCache[key]?.let { return it }
+        val result = computeSegments(primary, text)
+        if (segmentCache.size > 4096) segmentCache.clear()
+        segmentCache[key] = result
+        return result
+    }
+
+    private fun computeSegments(primary: Font, text: String): List<Pair<Font, String>> {
         val fallback = fallbackFor(primary)
         val out = mutableListOf<Pair<Font, String>>()
         val buffer = StringBuilder()

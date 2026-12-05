@@ -206,7 +206,13 @@ private class SummaryBlockRenderer(
     private val font: Font = settings.summaryFont()
 
     /** 解析后的显示行：codeBlock >= 0 表示落在 ``` 围栏里。 */
-    private data class BlockLine(val text: String, val codeBlock: Int, val original: Int)
+    private data class BlockLine(
+        val text: String,
+        val codeBlock: Int,
+        val original: Int,
+        /** 非代码行预先切好的显示分段（链接只显示文字），避免每帧重复跑正则 */
+        val parts: List<NoteLinks.Part>
+    )
 
     private val blockLines: List<BlockLine> by lazy { parseBlockLines() }
 
@@ -264,7 +270,7 @@ private class SummaryBlockRenderer(
         var x = textLeft
         var remaining = (bounds.width - indent(inlay) - 24).coerceAtLeast(20)
 
-        for (part in NoteLinks.segments(blockLine.text)) {
+        for (part in blockLine.parts) {
             if (remaining <= 0) break
             val visible = ellipsizeTo(part.text, remaining)
             if (visible.isEmpty()) continue
@@ -373,7 +379,7 @@ private class SummaryBlockRenderer(
                     return@forEachIndexed
                 }
 
-                for (part in NoteLinks.segments(line)) {
+                for (part in blockLine.parts) {
                     if (remaining <= 0) break
                     val visible = ellipsizeWidth(g2, metricsCache, font, part.text, remaining)
                     if (visible.isEmpty()) continue
@@ -445,9 +451,10 @@ private class SummaryBlockRenderer(
                 }
                 return@forEachIndexed
             }
-            out.add(BlockLine(line, block, index))
+            val parts = if (block >= 0) emptyList() else NoteLinks.segments(line)
+            out.add(BlockLine(line, block, index, parts))
         }
-        return out.ifEmpty { listOf(BlockLine("", -1, 0)) }
+        return out.ifEmpty { listOf(BlockLine("", -1, 0, emptyList())) }
     }
 
     /** 用宿主的语法高亮给每个代码块上色，再按解析后的行号摊平。 */
@@ -767,11 +774,16 @@ class AnchorRenderService(private val project: Project) {
         var lastWindowStart: Int = Int.MIN_VALUE
 
         /** 滚动时只补/删可视区的块，不重建 highlighter（否则千级锚点会卡死 EDT）。 */
+        private var lastScrollRepaint = 0L
         private val scrollListener = object : com.intellij.openapi.editor.event.VisibleAreaListener {
             override fun visibleAreaChanged(e: com.intellij.openapi.editor.event.VisibleAreaEvent) {
-                // 滚动后强制重绘一次：块滚出视口（尤其顶部）时会留下半截像素。
-                // repaint() 由 Swing 合并，不涉及任何 inlay/模型操作。
-                if (!editor.isDisposed) editor.contentComponent.repaint()
+                // 块滚出视口顶部的旧像素需要一次重绘；限流到 150ms 一次，
+                // 避免每个滚动 tick 都整块重绘编辑器（这是滚动 CPU 高的主因）。
+                val now = System.currentTimeMillis()
+                if (now - lastScrollRepaint >= 150) {
+                    lastScrollRepaint = now
+                    if (!editor.isDisposed) editor.contentComponent.repaint()
+                }
 
                 val window = windowOf()
                 if (lastWindowStart != Int.MIN_VALUE && Math.abs(window.first - lastWindowStart) < MARGIN / 2) return
